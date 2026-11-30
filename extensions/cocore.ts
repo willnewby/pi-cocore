@@ -184,6 +184,41 @@ function convertMessagesForOpenAI(messages: Message[]): unknown[] {
   return result;
 }
 
+function collectSystemPromptAndTools(messages: Message[]): {
+  prompt: string;
+  tools: Tool<any>[];
+} {
+  const content: string[] = [];
+  const sections = new Map<string, string>();
+  const tools = new Map<string, Tool<any>>();
+  for (const msg of messages) {
+    if (msg.role !== "system") continue;
+    const raw = msg as any;
+    if (typeof raw.content === "string" && raw.content) content.push(raw.content);
+    if (raw.sections && typeof raw.sections === "object") {
+      for (const [name, section] of Object.entries(raw.sections)) {
+        if (section === null) sections.delete(name);
+        else if (typeof section === "string" && section) sections.set(name, section);
+      }
+    }
+    if (Array.isArray(raw.toolsAdded)) {
+      for (const tool of raw.toolsAdded) {
+        if (tool && typeof tool.name === "string") tools.set(tool.name, tool);
+      }
+    }
+    if (Array.isArray(raw.toolsRemoved)) {
+      for (const removed of raw.toolsRemoved) {
+        const name = typeof removed === "string" ? removed : removed?.name;
+        if (name) tools.delete(name);
+      }
+    }
+  }
+  return {
+    prompt: [...content, ...sections.values()].join("\n\n"),
+    tools: [...tools.values()],
+  };
+}
+
 /**
  * Custom streaming implementation for Co/Core provider with retry logic.
  *
@@ -205,10 +240,25 @@ function streamCocore(
     const apiKey = options?.apiKey;
 
     // Detect model family for tool instruction injection
+    const collected = collectSystemPromptAndTools(context.messages);
     const family = getModelFamily(model.id);
-    const effectiveContext = family
-      ? injectToolInstructions(context, family)
-      : context;
+    let systemPrompt = collected.prompt;
+    if (family) {
+      const toolDescs = collected.tools.map((t) => ({
+        type: "function" as const,
+        function: {
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        },
+      }));
+      const instructions =
+        family === "qwen"
+          ? buildQwenToolInstructions(toolDescs)
+          : buildGemmaToolInstructions(toolDescs);
+      systemPrompt += instructions;
+    }
+    const availableTools = collected.tools;
 
     const output: AssistantMessage = {
       role: "assistant",
@@ -275,11 +325,11 @@ function streamCocore(
         output.stopReason = "stop";
 
         // Build request payload
-        const messages = convertMessagesForOpenAI(effectiveContext.messages);
-        if (effectiveContext.systemPrompt) {
+        const messages = convertMessagesForOpenAI(context.messages);
+        if (systemPrompt) {
           messages.unshift({
             role: "system",
-            content: effectiveContext.systemPrompt,
+            content: systemPrompt,
           });
         }
 
@@ -298,8 +348,8 @@ function streamCocore(
         }
 
         // Only include tools in OpenAI format for non-Gemma/Qwen models
-        if (!family && effectiveContext.tools && effectiveContext.tools.length > 0) {
-          body.tools = effectiveContext.tools.map((t: Tool<any>) => ({
+        if (!family && availableTools.length > 0) {
+          body.tools = availableTools.map((t) => ({
             type: "function",
             function: {
               name: t.name,
