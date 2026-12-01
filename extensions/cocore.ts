@@ -340,8 +340,9 @@ function streamCocore(
           stream_options: { include_usage: true },
         };
 
-        if (options?.maxTokens) {
-          body.max_tokens = options.maxTokens;
+        const maxTokens = options?.maxTokens ?? model.maxTokens;
+        if (maxTokens > 0) {
+          body.max_tokens = maxTokens;
         }
         if (options?.temperature !== undefined) {
           body.temperature = options.temperature;
@@ -1106,6 +1107,11 @@ function deriveModelCapabilities(modelId: string): ModelCapabilities {
   // Default: conservative values for a modern small-to-mid LLM
   let contextWindow = 32_768;
   let maxTokens = 8_192;
+
+  if (id.includes("inkling")) {
+    contextWindow = 262_144;
+    maxTokens = 32_768;
+  }
 
   // ── Qwen 2.5 family ──────────────────────────────────────────────────
   if (id.includes("qwen2.5")) {
